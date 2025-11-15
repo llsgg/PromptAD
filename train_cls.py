@@ -1,6 +1,8 @@
 import argparse
 
+import torch
 import torch.optim.lr_scheduler
+import torch.nn.functional as F
 
 from datasets import *
 from datasets import dataset_classes
@@ -9,7 +11,6 @@ from utils.metrics import *
 from utils.training_utils import *
 from PromptAD import *
 from utils.eval_utils import *
-from torchvision import transforms
 import random
 from tqdm import tqdm
 
@@ -41,12 +42,12 @@ def fit(model,
     features1 = []
     features2 = []
     for (data, mask, label, name, img_type) in train_data:
-
-        data = [model.transform(Image.fromarray(cv2.cvtColor(f.numpy(), cv2.COLOR_BGR2RGB))) for f in data]
-        data = torch.stack(data, dim=0).to(device)
-        _, _, feature_map1, feature_map2 = model.encode_image(data)
-        features1.append(feature_map1)
-        features2.append(feature_map2)
+        # 数据已经在数据加载器中完成转换，直接使用
+        with torch.no_grad():
+            data = data.to(device, non_blocking=True)
+            _, _, feature_map1, feature_map2 = model.encode_image(data)
+            features1.append(feature_map1)
+            features2.append(feature_map2)
 
     features1 = torch.cat(features1, dim=0)
     features2 = torch.cat(features2, dim=0)
@@ -60,11 +61,8 @@ def fit(model,
     best_result_dict = None
     for epoch in range(args.Epoch):
         for (data, mask, label, name, img_type) in train_data:
-            data = [model.transform(Image.fromarray(cv2.cvtColor(f.numpy(), cv2.COLOR_BGR2RGB))) for f in data]
-            data = torch.stack(data, dim=0).to(device)
-
-            # data = data[0:1, :, :, :].to(device)
-            data = data.to(device)
+            # 数据已经在数据加载器中完成转换，直接使用
+            data = data.to(device, non_blocking=True)
 
             normal_text_prompt, abnormal_text_prompt_handle, abnormal_text_prompt_learned = model.prompt_learner()
 
@@ -98,7 +96,7 @@ def fit(model,
             if model.precision == 'fp16':
                 logit_scale = model.model.logit_scale.half()
             else:
-                logit_scale = model.model.logit_scalef
+                logit_scale = model.model.logit_scale
 
             logits_v2t = torch.cat([l_pos, l_neg_v2t], dim=-1) * logit_scale
 
@@ -122,21 +120,19 @@ def fit(model,
         names = []
 
         for (data, mask, label, name, img_type) in dataloader:
+            # 数据已经在数据加载器中完成转换，直接使用
+            with torch.no_grad():
+                for d, n, l, m in zip(data, name, label, mask):
+                    test_imgs += [denormalization(d.cpu().numpy())]
+                    l = l.numpy()
+                    m = m.numpy()
+                    m[m > 0] = 1
 
-            data = [model.transform(Image.fromarray(f.numpy())) for f in data]
-            data = torch.stack(data, dim=0)
+                    names += [n]
+                    gt_list += [l]
+                    gt_mask_list += [m]
 
-            for d, n, l, m in zip(data, name, label, mask):
-                test_imgs += [denormalization(d.cpu().numpy())]
-                l = l.numpy()
-                m = m.numpy()
-                m[m > 0] = 1
-
-                names += [n]
-                gt_list += [l]
-                gt_mask_list += [m]
-
-            data = data.to(device)
+                data = data.to(device, non_blocking=True)
             score_img, score_map = model(data, 'cls')
             score_maps += score_map
             scores_img += score_img
@@ -215,7 +211,7 @@ def get_args():
     parser.add_argument("--load-memory", type=str2bool, default=True)
     parser.add_argument("--cal-pro", type=str2bool, default=False)
     parser.add_argument("--seed", type=int, default=111)
-    parser.add_argument("--gpu-id", type=int, default=4)
+    parser.add_argument("--gpu-id", type=int, default=3)
 
     # pure test
     parser.add_argument("--pure-test", type=str2bool, default=False)

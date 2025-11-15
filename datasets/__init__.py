@@ -30,15 +30,40 @@ def get_dataloader_from_args(phase, **kwargs):
         load_function=load_function_dict[kwargs['dataset']],
         category=kwargs['class_name'],
         phase=phase,
-        k_shot=kwargs['k_shot']
+        k_shot=kwargs['k_shot'],
+        img_resize=kwargs.get('img_resize', 240),
+        img_cropsize=kwargs.get('img_cropsize', 240)
     )
 
+    # 使用多进程加载数据，并启用pin_memory加速GPU传输
+    # Windows上使用spawn，需要设置num_workers，但persistent_workers可能有问题
+    import sys
+    is_windows = sys.platform == 'win32'
+    num_workers = min(4, kwargs.get('num_workers', 4))  # 限制worker数量避免过度占用CPU
+    
+    # Windows上persistent_workers可能有问题，所以只在非Windows系统上使用
+    use_persistent_workers = num_workers > 0 and not is_windows
+    
     if phase == 'train':
-        data_loader = DataLoader(dataset_inst, batch_size=kwargs['batch_size'], shuffle=True,
-                                  num_workers=8)
+        data_loader = DataLoader(
+            dataset_inst, 
+            batch_size=kwargs['batch_size'], 
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True,
+            persistent_workers=use_persistent_workers,
+            prefetch_factor=2 if num_workers > 0 else None
+        )
     else:
-        data_loader = DataLoader(dataset_inst, batch_size=kwargs['batch_size'], shuffle=False,
-                                 num_workers=8)
+        data_loader = DataLoader(
+            dataset_inst, 
+            batch_size=kwargs['batch_size'], 
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=True,
+            persistent_workers=use_persistent_workers,
+            prefetch_factor=2 if num_workers > 0 else None
+        )
 
 
     # debug_str = f"===> datasets: {kwargs['dataset']}, class name/len: {kwargs['class_name']}/{len(dataset_inst)}, batch size: {kwargs['batch_size']}"
