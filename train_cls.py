@@ -100,12 +100,34 @@ def fit(model,
 
             logits_v2t = torch.cat([l_pos, l_neg_v2t], dim=-1) * logit_scale
 
+
+            # =========================
+            # Sanity check for logits
+            # =========================
+            if torch.isnan(logits_v2t).any():
+                print("[ERROR] logits_v2t contains NaN!")
+            if not hasattr(model, '_printed_logits_once'):
+                print("logits_v2t shape:", logits_v2t.shape)
+                print("logits_v2t sample:", logits_v2t[0][:10].detach().cpu().numpy())
+                print("l_pos mean/std:", l_pos.mean().item(), l_pos.std().item())
+                print("l_neg_v2t mean/std:", l_neg_v2t.mean().item(), l_neg_v2t.std().item())
+                model._printed_logits_once = True
+
+
             target_v2t = torch.zeros([logits_v2t.shape[0]], dtype=torch.long).to(device)
 
             loss_v2t = criterion(logits_v2t, target_v2t)
 
             trip_loss = criterion_tip(cls_feature, normal_text_features_ahchor, abnormal_text_features_ahchor)
             loss = loss_v2t + trip_loss + loss_match_abnormal * args.lambda1
+
+            if not hasattr(model, '_printed_loss_once'):
+                print("Initial loss_v2t:", loss_v2t.item())
+                print("Initial trip_loss:", trip_loss.item())
+                print("Initial loss_match_abnormal:", loss_match_abnormal.item())
+                print("Total loss:", loss.item())
+                model._printed_loss_once = True
+
 
             loss.backward()
             optimizer.step()

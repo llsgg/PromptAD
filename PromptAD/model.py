@@ -34,6 +34,9 @@ class PromptLearner(nn.Module):
         else:
             dtype = torch.float32
 
+        # =========================
+        # 1. 处理类别 & 异常模板
+        # =========================
         state_anomaly1 = state_anomaly + class_state_abnormal[classname]
 
         if classname in class_mapping:
@@ -41,8 +44,12 @@ class PromptLearner(nn.Module):
 
         ctx_dim = clip_model.ln_final.weight.shape[0]
 
-        # random initialization
+        # =========================
+        # 2. 初始化可学习 ctx
+        # =========================
+        # normal context: (n_pro, n_ctx, dim)
         normal_ctx_vectors = torch.empty(n_pro, n_ctx, ctx_dim, dtype=dtype)
+        # abnormal context: (n_pro_ab, n_ctx_ab, dim)
         abnormal_ctx_vectors = torch.empty(n_pro_ab, n_ctx_ab, ctx_dim, dtype=dtype)
 
         nn.init.normal_(normal_ctx_vectors, std=0.02)
@@ -51,106 +58,223 @@ class PromptLearner(nn.Module):
         normal_prompt_prefix = " ".join(["N"] * n_ctx)
         abnormal_prompt_prefix = " ".join(["A"] * n_ctx_ab)
 
-        self.normal_ctx = nn.Parameter(normal_ctx_vectors)  # to be optimized
-        self.abnormal_ctx = nn.Parameter(abnormal_ctx_vectors)  # to be optimized
+        self.normal_ctx = nn.Parameter(normal_ctx_vectors)     # (n_pro, n_ctx, dim)
+        self.abnormal_ctx = nn.Parameter(abnormal_ctx_vectors) # (n_pro_ab, n_ctx_ab, dim)
 
-        # normal prompt
-        normal_prompts = [normal_prompt_prefix + " " + classname + "." for _ in range(n_pro)]
+        # =========================
+        # 3. 这里是我们新增的多模板设计
+        # =========================
+        # 一小套 normal 的语义模板（可以根据需要再加）
+        self.normal_templates = [
+            "{}.",
+            "a clean {}.",
+            "a perfect {}.",
+            "a normal {} without any defects.",
+            "a flawless {}.",
+        ]
+        self.n_temp_normal = len(self.normal_templates)
 
-        # abnormal prompt
+        # ---------- normal prompts ----------
+        normal_prompts = []
+        for _ in range(n_pro):
+            for tpl in self.normal_templates:
+                normal_prompts.append(normal_prompt_prefix + " " + tpl.format(classname))
+
+        # ---------- abnormal prompts (handle/MAP) ----------
         self.n_ab_handle = len(state_anomaly1)
-        abnormal_prompts_handle = [normal_prompt_prefix + " " + state.format(classname) + "." for state in state_anomaly1 for _ in range(n_pro)]
-        abnormal_prompts_learned = [normal_prompt_prefix + " " + abnormal_prompt_prefix + " " + classname + "." for _ in range(n_pro_ab) for _ in range(n_pro)]
+        abnormal_prompts_handle = []
+        for state in state_anomaly1:
+            for _ in range(n_pro):
+                # 原有写法: state 已经带 {} 占位，这里保持不变
+                abnormal_prompts_handle.append(
+                    normal_prompt_prefix + " " + state.format(classname) + "."
+                )
 
-        # abnormal_prompts = abnormal_prompts_learned + abnormal_prompts_handle
+        # ---------- abnormal prompts (learned/LAP) ----------
+        abnormal_prompts_learned = [
+            normal_prompt_prefix + " " + abnormal_prompt_prefix + " " + classname + "."
+            for _ in range(n_pro_ab)
+            for _ in range(n_pro)
+        ]
 
+        # =========================
+        # 4. tokenization & 初始 embedding
+        # =========================
         tokenized_normal_prompts = CLIPAD.tokenize(normal_prompts)
-        tokenized_abnormal_prompts_handle = torch.cat([CLIPAD.tokenize(p) for p in abnormal_prompts_handle])
-        tokenized_abnormal_prompts_learned = torch.cat([CLIPAD.tokenize(p) for p in abnormal_prompts_learned])
+        tokenized_abnormal_prompts_handle = torch.cat(
+            [CLIPAD.tokenize(p) for p in abnormal_prompts_handle]
+        )
+        tokenized_abnormal_prompts_learned = torch.cat(
+            [CLIPAD.tokenize(p) for p in abnormal_prompts_learned]
+        )
 
         with torch.no_grad():
             normal_embedding = clip_model.token_embedding(tokenized_normal_prompts).type(dtype)
-            abnormal_embedding_handle = clip_model.token_embedding(tokenized_abnormal_prompts_handle).type(dtype)
-            abnormal_embedding_learned = clip_model.token_embedding(tokenized_abnormal_prompts_learned).type(dtype)
+            abnormal_embedding_handle = clip_model.token_embedding(
+                tokenized_abnormal_prompts_handle
+            ).type(dtype)
+            abnormal_embedding_learned = clip_model.token_embedding(
+                tokenized_abnormal_prompts_learned
+            ).type(dtype)
 
-        # These token vectors will be saved when in save_model(),
-        # but they should be ignored in load_model() as we want to use
-        # those computed using the current class names
-        self.register_buffer("normal_token_prefix", normal_embedding[:, :1, :])  # SOS
-        self.register_buffer("normal_token_suffix", normal_embedding[:, 1 + n_ctx:, :])  # CLS, EOS
+        # =========================
+        # 5. 拆出 prefix / suffix
+        #    注意：normal 现在有 n_pro * n_temp_normal 条
+        # =========================
+        # normal: [SOS] + [N...N] + [classname...EOS...]
+        self.register_buffer("normal_token_prefix", normal_embedding[:, :1, :])  # (n_pro*Tn, 1, dim)
+        self.register_buffer("normal_token_suffix", normal_embedding[:, 1 + n_ctx:, :])
 
-        self.register_buffer("abnormal_token_prefix_handle", abnormal_embedding_handle[:, :1, :])  # SOS
-        self.register_buffer("abnormal_token_suffix_handle", abnormal_embedding_handle[:, 1 + n_ctx:, :])  # CLS, EOS
+        # abnormal handle (MAP)
+        self.register_buffer(
+            "abnormal_token_prefix_handle", abnormal_embedding_handle[:, :1, :]
+        )
+        self.register_buffer(
+            "abnormal_token_suffix_handle", abnormal_embedding_handle[:, 1 + n_ctx:, :]
+        )
 
-        self.register_buffer("abnormal_token_prefix_learned", abnormal_embedding_learned[:, :1, :])  # SOS
-        self.register_buffer("abnormal_token_suffix_learned", abnormal_embedding_learned[:, 1 + n_ctx + n_ctx_ab:, :])  # CLS, EOS
+        # abnormal learned (LAP)
+        self.register_buffer(
+            "abnormal_token_prefix_learned", abnormal_embedding_learned[:, :1, :]
+        )
+        self.register_buffer(
+            "abnormal_token_suffix_learned",
+            abnormal_embedding_learned[:, 1 + n_ctx + n_ctx_ab:, :],
+        )
 
+        # =========================
+        # 6. 保存若干属性（后面会用）
+        # =========================
         self.n_pro = n_pro
         self.n_ctx = n_ctx
         self.n_pro_ab = n_pro_ab
         self.n_ctx_ab = n_ctx_ab
-        self.tokenized_normal_prompts = tokenized_normal_prompts  # torch.Tensor
-        self.tokenized_abnormal_prompts_handle = tokenized_abnormal_prompts_handle  # torch.Tensor
-        self.tokenized_abnormal_prompts_learned = tokenized_abnormal_prompts_learned  # torch.Tensor
-        # self.tokenized_abnormal_prompts = torch.cat([tokenized_abnormal_prompts_handle, tokenized_abnormal_prompts_learned], dim=0)
-        # self.tokenized_abnormal_prompts = tokenized_abnormal_prompts_handle
-        # self.name_lens = name_lens
+
+        self.tokenized_normal_prompts = tokenized_normal_prompts  # (n_pro*Tn, L)
+        self.tokenized_abnormal_prompts_handle = tokenized_abnormal_prompts_handle
+        self.tokenized_abnormal_prompts_learned = tokenized_abnormal_prompts_learned
+
+        # Quick check of tokenization and embedding
+        if not hasattr(self, '_token_check'):
+            print("Tokenized normal prompts:", self.tokenized_normal_prompts.shape)
+            print("normal_token_prefix:", self.normal_token_prefix.shape)
+            print("normal_token_suffix:", self.normal_token_suffix.shape)
+            self._token_check = True
+
 
     def forward(self):
+        """
+        返回:
+          - normal_prompts: (n_pro*Tn, L_n, dim)
+          - abnormal_prompts_handle: (n_pro*n_ab_handle, L_h, dim)
+          - abnormal_prompts_learned: (n_pro*n_pro_ab, L_l, dim)
+        """
 
-        # learned normal prompt
-        normal_ctx = self.normal_ctx
+        # =========================
+        # 1. Normal prompts 组装 (带多模板)
+        # =========================
+        normal_ctx = self.normal_ctx                         # (n_pro, n_ctx, dim)
+        n_pro, n_ctx, dim = normal_ctx.shape
+        Tn = self.n_temp_normal
 
-        normal_prefix = self.normal_token_prefix
-        normal_suffix = self.normal_token_suffix
+        # 把 (n_pro, n_ctx, dim) 展开成 (n_pro*Tn, n_ctx, dim)
+        normal_ctx_expanded = (
+            normal_ctx
+            .unsqueeze(1)                                   # (n_pro, 1, n_ctx, dim)
+            .expand(n_pro, Tn, n_ctx, dim)                  # (n_pro, Tn, n_ctx, dim)
+            .reshape(-1, n_ctx, dim)                        # (n_pro*Tn, n_ctx, dim)
+        )
+
+        normal_prefix = self.normal_token_prefix             # (n_pro*Tn, 1, dim)
+        normal_suffix = self.normal_token_suffix             # (n_pro*Tn, *, dim)
 
         normal_prompts = torch.cat(
             [
-                normal_prefix,  # (n_pro, 1, dim)
-                normal_ctx,     # (n_pro, n_ctx, dim)
-                normal_suffix,  # (n_pro, *, dim)
+                normal_prefix,      # (n_pro*Tn, 1, dim)
+                normal_ctx_expanded,# (n_pro*Tn, n_ctx, dim)
+                normal_suffix,      # (n_pro*Tn, *, dim)
             ],
             dim=1,
         )
 
-        # handle abnormal prompt
+        # =========================
+        # 2. MAP (handle 异常 prompt)
+        # =========================
         n_ab_handle = self.n_ab_handle
 
-        n_pro, n_ctx, dim = normal_ctx.shape
-        normal_ctx1 = normal_ctx.unsqueeze(0).expand(n_ab_handle, -1, -1, -1).reshape(-1, n_ctx, dim)
+        # normal_ctx: (n_pro, n_ctx, dim)
+        normal_ctx1 = (
+            normal_ctx
+            .unsqueeze(0)                                   # (1, n_pro, n_ctx, dim)
+            .expand(n_ab_handle, -1, -1, -1)                # (n_ab_handle, n_pro, n_ctx, dim)
+            .reshape(-1, n_ctx, dim)                        # (n_ab_handle*n_pro, n_ctx, dim)
+        )
 
         abnormal_prefix_handle = self.abnormal_token_prefix_handle
         abnormal_suffix_handle = self.abnormal_token_suffix_handle
 
         abnormal_prompts_handle = torch.cat(
             [
-                abnormal_prefix_handle,     # (n_pro * n_ab_handle, 1, dim)
-                normal_ctx1,                # (n_pro * n_ab_handle, n_ctx, dim)
-                abnormal_suffix_handle,     # (n_pro * n_ab_handle, *, dim)
+                abnormal_prefix_handle,     # (n_pro*n_ab_handle, 1, dim)
+                normal_ctx1,                # (n_pro*n_ab_handle, n_ctx, dim)
+                abnormal_suffix_handle,     # (n_pro*n_ab_handle, *, dim)
             ],
             dim=1,
         )
 
-        # learned abnormal prompt
+        # =========================
+        # 3. LAP (learned 异常 prompt)
+        # =========================
         abnormal_prefix_learned = self.abnormal_token_prefix_learned
         abnormal_suffix_learned = self.abnormal_token_suffix_learned
-        abnormal_ctx = self.abnormal_ctx
+        abnormal_ctx = self.abnormal_ctx                     # (n_pro_ab, n_ctx_ab, dim)
+
         n_pro_ad, n_ctx_ad, dim_ad = abnormal_ctx.shape
-        normal_ctx2 = normal_ctx.unsqueeze(0).expand(self.n_pro_ab, -1, -1, -1).reshape(-1, n_ctx, dim)
-        abnormal_ctx = abnormal_ctx.unsqueeze(0).expand(self.n_pro, -1, -1, -1).reshape(-1, n_ctx_ad, dim_ad)
+
+        # normal_ctx2: (n_pro*n_pro_ab, n_ctx, dim)
+        normal_ctx2 = (
+            normal_ctx
+            .unsqueeze(0)                                   # (1, n_pro, n_ctx, dim)
+            .expand(self.n_pro_ab, -1, -1, -1)              # (n_pro_ab, n_pro, n_ctx, dim)
+            .reshape(-1, n_ctx, dim)                        # (n_pro_ab*n_pro, n_ctx, dim)
+        )
+
+        # abnormal_ctx expanded: (n_pro*n_pro_ab, n_ctx_ab, dim)
+        abnormal_ctx_expanded = (
+            abnormal_ctx
+            .unsqueeze(0)                                   # (1, n_pro_ab, n_ctx_ab, dim)
+            .expand(self.n_pro, -1, -1, -1)                 # (n_pro, n_pro_ab, n_ctx_ab, dim)
+            .reshape(-1, n_ctx_ad, dim_ad)                  # (n_pro*n_pro_ab, n_ctx_ab, dim)
+        )
 
         abnormal_prompts_learned = torch.cat(
             [
-                abnormal_prefix_learned,        # (n_pro * n_pro_ab, 1, dim)
-                normal_ctx2,                    # (n_pro * n_pro_ab, n_ctx, dim)
-                abnormal_ctx,                   # (n_pro * n_pro_ab, n_ctx_ab, dim)
-                abnormal_suffix_learned,        # (n_pro * n_pro_ab, *, dim)
+                abnormal_prefix_learned,        # (n_pro*n_pro_ab, 1, dim)
+                normal_ctx2,                    # (n_pro*n_pro_ab, n_ctx, dim)
+                abnormal_ctx_expanded,          # (n_pro*n_pro_ab, n_ctx_ab, dim)
+                abnormal_suffix_learned,        # (n_pro*n_pro_ab, *, dim)
             ],
             dim=1,
         )
 
-        # abnormal_prompts = torch.cat([abnormal_prompts_handle, abnormal_prompts_learned], dim=0)
-        # abnormal_prompts = abnormal_prompts_handle
+        # =========================
+        # Sanity Check: shapes & NaN
+        # =========================
+        if normal_prompts.isnan().any():
+            print("[ERROR] normal_prompts contains NaN!")
+        if abnormal_prompts_handle.isnan().any():
+            print("[ERROR] abnormal_prompts_handle contains NaN!")
+        if abnormal_prompts_learned.isnan().any():
+            print("[ERROR] abnormal_prompts_learned contains NaN!")
+
+        # 打印一次 shape（只打印一次）
+        if not hasattr(self, '_printed_once'):
+            print("=== PromptLearner Sanity Check ===")
+            print("normal_prompts:", normal_prompts.shape)
+            print("abnormal_prompts_handle:", abnormal_prompts_handle.shape)
+            print("abnormal_prompts_learned:", abnormal_prompts_learned.shape)
+            self._printed_once = True
+
 
         return normal_prompts, abnormal_prompts_handle, abnormal_prompts_learned
 
@@ -180,7 +304,7 @@ class PromptAD(torch.nn.Module):
 
         # version v1: no norm for each of linguistic embedding
         # version v1:    norm for each of linguistic embedding
-        self.version = 'V1' # V1:
+        self.version = 'V2' # V1:
         # visual textual, textual_visual
 
         self.transform = transforms.Compose([
@@ -286,6 +410,29 @@ class PromptAD(torch.nn.Module):
         avr_abnormal_text_features = avr_abnormal_text_features
         text_features = torch.cat([avr_normal_text_features, avr_abnormal_text_features], dim=0)
         self.text_features.copy_(text_features / text_features.norm(dim=-1, keepdim=True))
+
+        # =========================
+        # Sanity Check: text features
+        # =========================
+        if not hasattr(self, '_printed_text_once'):
+            print("=== Text Feature Sanity Check ===")
+            print("normal_text_features:", normal_text_features.shape)
+            print("abnormal_text_features:", abnormal_text_features.shape)
+            print("avr_normal_text_features:", avr_normal_text_features.shape)
+            print("avr_abnormal_text_features:", avr_abnormal_text_features.shape)
+            print("text_features (final):", text_features.shape)
+
+            # 检查是否有 NaN/Inf
+            if torch.isnan(text_features).any():
+                print("[ERROR] text_features contains NaN!")
+            if torch.isinf(text_features).any():
+                print("[ERROR] text_features contains Inf!")
+
+            print("Prototype norms:",
+                  text_features.norm(dim=-1))
+
+            self._printed_text_once = True
+
 
     def build_image_feature_gallery(self, features1, features2):
         b1, n1, d1 = features1.shape
